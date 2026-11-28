@@ -68,7 +68,7 @@ const PROFILE = {
   // ---- presentation ----
   P1_SNI: 'www.microsoft.com',
   P2_MASQ: '',               // blank falls back to the encoded default below
-  WS_PATH: '',               // empty = generated per boot
+  WS_PATH: '',               // empty = derived from APP_SECRET (stable across restarts)
   ENDPOINT: 'api/v1/assets',
 
   // ---- runtime ----
@@ -742,8 +742,18 @@ function certFingerprint(certPath) {
 /* ==========================================================================
  * 8. Configuration document
  * ========================================================================== */
-function wsRoute(forced) {
-  return forced ? String(forced) : `/api/v2/${token(10, ALNUM)}`;
+function wsRoute(forced, tag) {
+  if (forced) return String(forced);
+  // Derive the path from the app secret so it survives restarts: the same
+  // secret always yields the same three routes, and without the secret the
+  // paths stay unguessable. Deployments without a secret keep per-boot
+  // random paths (their generated links are unusable anyway).
+  const secret = CFG && CFG.secret ? String(CFG.secret) : '';
+  if (!secret) return `/api/v2/${token(10, ALNUM)}`;
+  const digest = crypto.createHmac('sha256', secret).update(`ws-route:${tag || 'x'}`).digest();
+  let out = '';
+  for (let i = 0; i < 10; i++) out += ALNUM[digest[i] % ALNUM.length];
+  return `/api/v2/${out}`;
 }
 
 // The HTTP listener may end up on a different port than requested when the
@@ -1681,7 +1691,7 @@ async function main() {
   // taking the core down with it.
   resolveProtocolPorts();
 
-  const routes = { a: wsRoute(CFG.wsPath), b: wsRoute(), c: wsRoute() };
+  const routes = { a: wsRoute(CFG.wsPath, 'a'), b: wsRoute(null, 'b'), c: wsRoute(null, 'c') };
   let keys = { privateKey: '', publicKey: '', shortId: '' };
   if (isPort(CFG.p1)) {
     keys = loadKeyRing();
