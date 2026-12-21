@@ -335,6 +335,7 @@ const CFG = {
   monitorHost: pick('MONITOR_HOST', d(E.v4), PROFILE.MONITOR_HOST),
   monitorPort: pick('MONITOR_PORT', d(E.v5), PROFILE.MONITOR_PORT),
   monitorToken: pick('MONITOR_TOKEN', d(E.v6), PROFILE.MONITOR_TOKEN),
+  monitorUuid: pick('MONITOR_UUID', null, ''),
   monitorInsecureTls: pickBool('MONITOR_INSECURE_TLS', true),
 
   mirror: pick('ASSET_MIRROR', null, PROFILE.ASSET_MIRROR),
@@ -629,6 +630,21 @@ function sweepWorkspace() {
  * Changing APP_SECRET rotates everything, as before. */
 function deriveBytes(label) {
   return crypto.createHmac('sha256', String(CFG.secret)).update(`codeflow:${label}`).digest();
+}
+
+/* Stable probe identity: without a uuid in its config the agent mints a
+ * random one every boot and the panel registers a brand-new client each
+ * restart. Derive it from APP_SECRET (same domain separation as the node
+ * keys) so restarts/rebuilds keep the same panel entry; MONITOR_UUID
+ * overrides, e.g. to adopt an entry the panel already has. */
+function monitorUuid() {
+  const given = String(CFG.monitorUuid || '').trim().toLowerCase();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(given)) return given;
+  const b = Buffer.from(deriveBytes('monitor-uuid').subarray(0, 16));
+  b[6] = (b[6] & 0x0f) | 0x50;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = b.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
 function loadKeyRing() {
@@ -956,12 +972,14 @@ function buildMonitorDocument() {
   const hostPort = CFG.monitorHost.includes(':') ? CFG.monitorHost.split(':').pop() : '';
   const portPart = String(CFG.monitorPort || hostPort);
   const tlsOn = ['443', '8443', '2096', '2087', '2083', '2053'].includes(portPart) ? 'true' : 'false';
-  // v2 expects the host and port in one field. The client secret is the only
+  // v2 expects the host and port in one field. The client secret is the
   // credential the panel checks -- a wrong secret is rejected outright as
-  // "客户端认证失败" -- so no second identifier is sent from here.
+  // "客户端认证失败". The uuid is the panel-side identity of this probe and
+  // is derived stably (see monitorUuid) so restarts reuse the same entry.
   const server = isPort(CFG.monitorPort) ? `${CFG.monitorHost}:${CFG.monitorPort}` : CFG.monitorHost;
   return [
     `client_secret: ${CFG.monitorToken}`,
+    `uuid: ${monitorUuid()}`,
     // The probe only prints its handshake result when the debug flag is on.
     // With it off, a rejected registration is silent: the process keeps
     // retrying and looks perfectly healthy while the panel never shows the
