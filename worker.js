@@ -3,11 +3,13 @@
  *
  * Serves runtime binaries from a private R2 bucket over a custom domain.
  * The bucket itself stays private -- only this worker can read it -- and the
- * custom domain is the public door onto it. No shared secret is involved:
- * a request that reaches the domain is served.
+ * custom domain is the public door onto it. When the ASSET_TOKEN secret is
+ * set, requests must present it (Authorization: Bearer, or x-asset-token);
+ * unset, any request that reaches the domain is served.
  *
  * Bindings:
  *   ASSETS       R2 bucket (private)
+ *   ASSET_TOKEN  optional shared secret
  *
  * Routes:
  *   GET /healthz              liveness probe
@@ -19,6 +21,17 @@
 // so a name that is not listed here simply does not exist.
 const ALLOWED = new Set(['core-engine', 'edge-router', 'health-agent', 'nezha-agent']);
 const ARCHS = new Set(['amd64', 'arm64']);
+
+// Length-independent comparison so the token cannot be probed byte by byte
+// through response timing.
+function tokenMatches(presented, expected) {
+  const a = String(presented || '');
+  const b = String(expected || '');
+  let diff = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) diff |= (a.charCodeAt(i % (a.length || 1)) || 0) ^ (b.charCodeAt(i % (b.length || 1)) || 0);
+  return diff === 0;
+}
 
 function json(body, status, extra) {
   return new Response(JSON.stringify(body), {
@@ -66,7 +79,7 @@ export default {
     if (env.ASSET_TOKEN) {
       const auth = request.headers.get('authorization') || '';
       const presented = auth.startsWith('Bearer ') ? auth.slice(7) : (request.headers.get('x-asset-token') || '');
-      if (presented !== env.ASSET_TOKEN) return json({ error: 'not found' }, 404);
+      if (!tokenMatches(presented, env.ASSET_TOKEN)) return json({ error: 'not found' }, 404);
     }
 
     // The range is only forwarded when the request actually asks for one.
@@ -82,7 +95,9 @@ export default {
 
     const headers = new Headers();
     headers.set('content-type', 'application/octet-stream');
-    headers.set('cache-control', 'public, max-age=3600');
+    // An authenticated response must never enter a shared cache: a cached
+    // copy would be served to later requests without the token check.
+    headers.set('cache-control', env.ASSET_TOKEN ? 'private, no-store' : 'public, max-age=3600');
     headers.set('etag', object.httpEtag);
     headers.set('x-content-type-options', 'nosniff');
 

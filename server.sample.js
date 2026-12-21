@@ -29,7 +29,17 @@ const { spawn, spawnSync } = require('child_process');
  * ========================================================================== */
 const PROFILE = {
   // ---- identity ----
-  APP_SECRET: '', // tenant master key
+  APP_SECRET: '', // client credential published in the subscription
+  // Optional master key for deriving server-side identity (Reality/Hysteria2
+  // keys, WS routes, probe uuid). Empty = derive from APP_SECRET, as before.
+  // Set it to a value that never appears in a subscription so a leaked link
+  // does not also hand out the server private keys.
+  DERIVE_SECRET: '',
+  // Optional per-instance discriminator. Empty = legacy identity. Give two
+  // instances that share one APP_SECRET different INSTANCE_IDs and every
+  // derived identity (node keys, WS routes, probe uuid) separates; setting
+  // it on an existing instance rotates that identity once.
+  INSTANCE_ID: '',
   REGION_TAG: '',
 
   // ---- primary listener ----
@@ -53,7 +63,7 @@ const PROFILE = {
 
   // ---- monitoring agent (optional). Fill host + token to enable. ----
   MONITOR_HOST: '', // empty = probe disabled (opt-in via env)
-  MONITOR_PORT: '443',
+  MONITOR_PORT: '', // empty = port from MONITOR_HOST, else 443
   MONITOR_TOKEN: '', // set host + token (and MONITOR_ENABLED not false) to enable
 
   // ---- asset mirror ----
@@ -273,7 +283,7 @@ function pickInt(newName, oldName, fallback, min, max) {
 }
 
 function isDisabledValue(v) {
-  return ['false', 'off', 'disabled', 'none', 'no', '0'].includes(String(v || '').trim().toLowerCase());
+  return ['false', 'off', 'disable', 'disabled', 'none', 'no', '0'].includes(String(v || '').trim().toLowerCase());
 }
 
 /* APP_SECRET doubles as the VLESS/VMess client id, which must be a UUID.
@@ -293,7 +303,8 @@ function normalizeSecret(raw) {
 function pickBool(newName, fallback) {
   const raw = pick(newName, null, '');
   if (raw === '') return fallback;
-  return !['false', 'disable', 'no', '0'].includes(String(raw).toLowerCase());
+  // Same disabled vocabulary as MONITOR_ENABLED: off/disabled/none/no/0/false.
+  return !isDisabledValue(raw);
 }
 
 function pickLogLevel(raw) {
@@ -314,6 +325,8 @@ function deriveEndpoint(raw) {
  * deployment keeps working after the switch, but they are never logged. */
 const CFG = {
   secret: pick('APP_SECRET', d(E.v10), PROFILE.APP_SECRET),
+  deriveSecret: pick('DERIVE_SECRET', null, PROFILE.DERIVE_SECRET),
+  instanceId: pick('INSTANCE_ID', null, PROFILE.INSTANCE_ID),
   regionTag: pick('REGION_TAG', d(E.v11), PROFILE.REGION_TAG),
 
   listenPort: pickInt('LISTEN_PORT', d(E.v7), PROFILE.LISTEN_PORT),
@@ -341,7 +354,6 @@ const CFG = {
   mirror: pick('ASSET_MIRROR', null, PROFILE.ASSET_MIRROR),
   assetToken: pick('ASSET_TOKEN', null, ''),
   allowInsecureTls: pickBool('ALLOW_INSECURE_TLS', false),
-  detectLabel: pickBool('DETECT_LABEL', true),
   mirrorFallback: pick('ASSET_MIRROR_FALLBACK', null, PROFILE.ASSET_MIRROR_FALLBACK),
 
   syncUrl: pick('SYNC_URL', d(E.v21), PROFILE.SYNC_URL),
@@ -413,6 +425,8 @@ function configPresence() {
   };
   return {
     appSecret: has('APP_SECRET') || has(d(E.v10)),
+    deriveSecret: has('DERIVE_SECRET'),
+    instanceId: has('INSTANCE_ID'),
     listenPort: has('LISTEN_PORT') || has(d(E.v7)),
     httpPort: has('HTTP_PORT') || has(d(E.v12)) || has('LISTEN_PORT') || has(d(E.v7)),
     publicHost: has('PUBLIC_HOST') || has(d(E.v8)),
@@ -423,6 +437,9 @@ function configPresence() {
     monitorHost: has('MONITOR_HOST') || has(d(E.v4)),
     monitorPort: has('MONITOR_PORT') || has(d(E.v5)),
     monitorToken: has('MONITOR_TOKEN') || has(d(E.v6)),
+    monitorUuid: has('MONITOR_UUID'),
+    monitorEnabled: has('MONITOR_ENABLED'),
+    assetToken: has('ASSET_TOKEN'),
     tunnelHost: has('TUNNEL_HOST') || has(d(E.v1)),
     tunnelCred: has('TUNNEL_CRED') || has(d(E.v2)),
     edgeHost: has('EDGE_HOST') || has(d(E.v19)),
@@ -523,6 +540,9 @@ function request(url, opts) {
   return new Promise((resolve, reject) => {
     let target;
     try { target = new URL(url); } catch (e) { reject(new Error('bad url')); return; }
+    if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+      reject(new Error('bad url')); return;
+    }
     const lib = target.protocol === 'https:' ? https : http;
     const req = lib.request({
       method: options.method || 'GET',
@@ -539,13 +559,40 @@ function request(url, opts) {
     }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
         res.resume();
-        const next = new URL(res.headers.location, url).toString();
-        resolve(request(next, Object.assign({}, options, { redirectsLeft: redirectsLeft - 1 })));
+        const next = new URL(res.headers.location, url);
+        const nextOptions = Object.assign({}, options, { redirectsLeft: redirectsLeft - 1 });
+        // Credentials must not follow a redirect to a different origin: a
+        // mirror answering 302 to somewhere else would otherwise collect
+        // the asset token.
+        if (next.origin !== target.origin && nextOptions.headers) {
+          const headers = Object.assign({}, nextOptions.headers);
+          Object.keys(headers).forEach((k) => {
+            if (['authorization', 'x-asset-token', 'cookie'].includes(k.toLowerCase())) delete headers[k];
+          });
+          nextOptions.headers = headers;
+        }
+        if (res.statusCode === 303) {
+          nextOptions.method = 'GET';
+          delete nextOptions.body;
+          if (nextOptions.headers) {
+            const headers = Object.assign({}, nextOptions.headers);
+            Object.keys(headers).forEach((k) => {
+              if (['content-length', 'content-type'].includes(k.toLowerCase())) delete headers[k];
+            });
+            nextOptions.headers = headers;
+          }
+        }
+        resolve(request(next.toString(), nextOptions));
         return;
       }
       if (options.stream) { resolve(res); return; }
       const chunks = [];
-      res.on('data', (c) => chunks.push(c));
+      let received = 0;
+      res.on('data', (c) => {
+        received += c.length;
+        if (received > 2 * 1024 * 1024) { req.destroy(); reject(new Error('response too large')); return; }
+        chunks.push(c);
+      });
       res.on('end', () => {
         const buf = Buffer.concat(chunks);
         const enc = String(res.headers['content-encoding'] || '').toLowerCase();
@@ -600,7 +647,6 @@ const P = {
   monitorCfg: path.join(RUN_DIR, `agent-${token(6, LOWER)}.yaml`),
   cert: path.join(RUN_DIR, `cert-${token(6, LOWER)}.pem`),
   key: path.join(RUN_DIR, `key-${token(6, LOWER)}.pem`),
-  keys: path.join(BASE_DIR, 'keyring.dat'),
 };
 
 function sweepWorkspace() {
@@ -615,7 +661,13 @@ function sweepWorkspace() {
   try {
     fs.readdirSync(BASE_DIR).forEach((name) => {
       if (!/^[a-z]{8}$/.test(name)) return;
-      try { fs.rmSync(path.join(BASE_DIR, name), { recursive: true, force: true }); } catch (e) { /* skip */ }
+      const full = path.join(BASE_DIR, name);
+      try {
+        // Age guard: a sibling instance sharing this WORK_DIR has a live
+        // run directory with a fresh mtime; only sweep stale leftovers.
+        if (Date.now() - fs.statSync(full).mtimeMs < 3600 * 1000) return;
+        fs.rmSync(full, { recursive: true, force: true });
+      } catch (e) { /* skip */ }
     });
   } catch (e) { /* base dir missing */ }
 }
@@ -623,13 +675,24 @@ function sweepWorkspace() {
 /* ==========================================================================
  * 6. Key material
  * ========================================================================== */
-/* Key material is derived from APP_SECRET with domain-separated labels, so
- * node parameters (Reality pbk/sid, Hysteria2 cert pin, WS routes) survive
- * container recreation on an ephemeral filesystem. APP_SECRET already is
- * every protocol credential, so deriving from it adds no new exposure.
- * Changing APP_SECRET rotates everything, as before. */
+/* Key material is derived with domain-separated labels, so node parameters
+ * (Reality pbk/sid, Hysteria2 cert pin, WS routes) survive container
+ * recreation on an ephemeral filesystem. The derivation master is
+ * DERIVE_SECRET when set, else APP_SECRET (legacy behaviour, byte-identical
+ * identity). APP_SECRET is published in every subscription link, so deriving
+ * server private keys from it lets anyone holding a link recompute them;
+ * DERIVE_SECRET exists to break that. INSTANCE_ID, when set, is mixed into
+ * every label so instances sharing one APP_SECRET still separate.
+ * Changing the master or the instance id rotates everything. */
+function deriveMaster() {
+  return String(CFG.deriveSecret || CFG.secret || '');
+}
+function deriveLabel(label) {
+  const inst = String(CFG.instanceId || '').trim();
+  return inst ? `${label}:${inst}` : label;
+}
 function deriveBytes(label) {
-  return crypto.createHmac('sha256', String(CFG.secret)).update(`codeflow:${label}`).digest();
+  return crypto.createHmac('sha256', deriveMaster()).update(`codeflow:${deriveLabel(label)}`).digest();
 }
 
 /* Stable probe identity: without a uuid in its config the agent mints a
@@ -637,18 +700,33 @@ function deriveBytes(label) {
  * restart. Derive it from APP_SECRET (same domain separation as the node
  * keys) so restarts/rebuilds keep the same panel entry; MONITOR_UUID
  * overrides, e.g. to adopt an entry the panel already has. */
+let MONITOR_UUID_CACHE = '';
 function monitorUuid() {
+  if (MONITOR_UUID_CACHE) return MONITOR_UUID_CACHE;
   const given = String(CFG.monitorUuid || '').trim().toLowerCase();
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(given)) return given;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(given)) {
+    MONITOR_UUID_CACHE = given;
+    return given;
+  }
+  if (given) log('error', 'monitor', 'MONITOR_UUID is not a valid uuid; falling back to the derived identity');
+  if (!deriveMaster()) {
+    // No master to derive from: a fixed fallback would make every such
+    // deployment register as the same panel client. Random per boot, like
+    // the pre-derivation behaviour, and say so.
+    MONITOR_UUID_CACHE = crypto.randomUUID();
+    log('error', 'monitor', 'no APP_SECRET/DERIVE_SECRET to derive a stable probe uuid from; this boot registers as a new panel client');
+    return MONITOR_UUID_CACHE;
+  }
   const b = Buffer.from(deriveBytes('monitor-uuid').subarray(0, 16));
   b[6] = (b[6] & 0x0f) | 0x50;
   b[8] = (b[8] & 0x3f) | 0x80;
   const h = b.toString('hex');
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+  MONITOR_UUID_CACHE = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+  return MONITOR_UUID_CACHE;
 }
 
 function loadKeyRing() {
-  if (CFG.secret) {
+  if (deriveMaster()) {
     const raw = Buffer.from(deriveBytes('reality-x25519'));
     // X25519 clamping, applied here so the private key handed to the core
     // and the public key published in the subscription always agree.
@@ -753,7 +831,7 @@ function toPem(label, der) {
  * Avoids the openssl dependency and gives every deployment its own material,
  * so no certificate is ever shared between instances. */
 function selfSign(commonName) {
-  const { publicKey, privateKey } = CFG.secret
+  const { publicKey, privateKey } = deriveMaster()
     ? derivedEcKeyPair()
     : crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const spki = publicKey.export({ type: 'spki', format: 'der' });
@@ -793,9 +871,9 @@ function selfSign(commonName) {
 
 function ensureCertificates(certPath, keyPath, cn) {
   if (fs.existsSync(certPath) && fs.existsSync(keyPath)) return true;
-  // With a secret, the in-process signer derives a stable key; openssl would
-  // generate a fresh random key each boot and change the published pin.
-  if (!CFG.secret && hasOpenssl()) {
+  // With a derivation master, the in-process signer derives a stable key;
+  // openssl would generate a fresh random key each boot and change the pin.
+  if (!deriveMaster() && hasOpenssl()) {
     const r1 = spawnSync('openssl', ['ecparam', '-genkey', '-name', 'prime256v1', '-out', keyPath], { stdio: 'ignore' });
     if (r1.status === 0) {
       const r2 = spawnSync('openssl', [
@@ -846,9 +924,9 @@ function wsRoute(forced, tag) {
   // secret always yields the same three routes, and without the secret the
   // paths stay unguessable. Deployments without a secret keep per-boot
   // random paths (their generated links are unusable anyway).
-  const secret = CFG && CFG.secret ? String(CFG.secret) : '';
+  const secret = CFG ? deriveMaster() : '';
   if (!secret) return `/api/v2/${token(10, ALNUM)}`;
-  const digest = crypto.createHmac('sha256', secret).update(`ws-route:${tag || 'x'}`).digest();
+  const digest = crypto.createHmac('sha256', secret).update(`ws-route:${deriveLabel(tag || 'x')}`).digest();
   let out = '';
   for (let i = 0; i < 10; i++) out += ALNUM[digest[i] % ALNUM.length];
   return `/api/v2/${out}`;
@@ -859,16 +937,29 @@ function wsRoute(forced, tag) {
 // Everything that needs to advertise the address must read it from here.
 let HTTP_BOUND_PORT = Number(CFG.httpPort);
 
-function buildDocument(keys, routes) {
-  const sniffer = { enabled: true, destOverride: [d(E.tls), 'http', 'quic'], metadataOnly: false };
-
-  // Internal loopback listeners are handed out from a high base so they cannot
-  // collide with the HTTP surface, which on most PaaS platforms lands on a low
-  // port such as 3001. Overlap here makes the core refuse to start.
-  let base = 36000 + (process.pid % 4000);
+/* Internal loopback listeners are handed out from a high base so they cannot
+ * collide with the HTTP surface, which on most PaaS platforms lands on a low
+ * port such as 3001. Overlap makes the core refuse to start, so each
+ * candidate is probed for actual availability instead of trusting the
+ * pid-derived arithmetic not to land on a port something else holds. */
+async function allocateInternalPorts() {
   const taken = new Set([Number(CFG.listenPort), HTTP_BOUND_PORT, Number(CFG.p1), Number(CFG.p2), Number(CFG.p3), Number(CFG.tunnelPort)]);
-  const next = () => { while (taken.has(base)) base += 1; taken.add(base); return base; };
-  const IN = { tcp: next(), wsA: next(), wsB: next(), wsC: next() };
+  let base = 36000 + (process.pid % 4000);
+  const alloc = async () => {
+    for (;;) {
+      while (taken.has(base)) base += 1;
+      const candidate = base;
+      taken.add(candidate);
+      base += 1;
+      // findFreePort(candidate - 1) returns candidate itself only when free.
+      if (await findFreePort(candidate - 1) === candidate) return candidate;
+    }
+  };
+  return { tcp: await alloc(), wsA: await alloc(), wsB: await alloc(), wsC: await alloc() };
+}
+
+function buildDocument(keys, routes, IN) {
+  const sniffer = { enabled: true, destOverride: [d(E.tls), 'http', 'quic'], metadataOnly: false };
 
   const doc = {
     log: { access: process.platform === 'win32' ? 'NUL' : '/dev/null', error: process.platform === 'win32' ? 'NUL' : '/dev/null', loglevel: d(E.none) },
@@ -967,19 +1058,35 @@ function buildDocument(keys, routes) {
 }
 
 function buildMonitorDocument() {
-  // The port may live in MONITOR_PORT rather than in the host string, so both
-  // have to be considered before deciding whether TLS is required.
-  const hostPort = CFG.monitorHost.includes(':') ? CFG.monitorHost.split(':').pop() : '';
-  const portPart = String(CFG.monitorPort || hostPort);
-  const tlsOn = ['443', '8443', '2096', '2087', '2083', '2053'].includes(portPart) ? 'true' : 'false';
+  // Accept a host pasted with a scheme or trailing slash, and bracket bare
+  // IPv6 literals; the agent wants a plain host:port.
+  let host = String(CFG.monitorHost || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  let hostPort = '';
+  if (host.startsWith('[')) {
+    const close = host.indexOf(']');
+    if (close > 0) {
+      hostPort = host.slice(close + 1).replace(/^:/, '');
+      host = host.slice(1, close);
+    }
+  } else if ((host.match(/:/g) || []).length === 1) {
+    const cut = host.lastIndexOf(':');
+    hostPort = host.slice(cut + 1);
+    host = host.slice(0, cut);
+  }
+  const effectivePort = isPort(CFG.monitorPort) ? String(CFG.monitorPort)
+    : (isPort(hostPort) ? hostPort : '443');
+  const tlsOn = ['443', '8443', '2096', '2087', '2083', '2053'].includes(effectivePort) ? 'true' : 'false';
   // v2 expects the host and port in one field. The client secret is the
   // credential the panel checks -- a wrong secret is rejected outright as
   // "客户端认证失败". The uuid is the panel-side identity of this probe and
   // is derived stably (see monitorUuid) so restarts reuse the same entry.
-  const server = isPort(CFG.monitorPort) ? `${CFG.monitorHost}:${CFG.monitorPort}` : CFG.monitorHost;
+  // Values are JSON-quoted, which YAML accepts, so a token containing
+  // ':' or '#' cannot corrupt the document.
+  const hostForServer = host.includes(':') ? `[${host}]` : host;
+  const server = effectivePort ? `${hostForServer}:${effectivePort}` : hostForServer;
   return [
-    `client_secret: ${CFG.monitorToken}`,
-    `uuid: ${monitorUuid()}`,
+    `client_secret: ${JSON.stringify(String(CFG.monitorToken))}`,
+    `uuid: ${JSON.stringify(monitorUuid())}`, 
     // The probe only prints its handshake result when the debug flag is on.
     // With it off, a rejected registration is silent: the process keeps
     // retrying and looks perfectly healthy while the panel never shows the
@@ -994,7 +1101,7 @@ function buildMonitorDocument() {
     `insecure_tls: ${CFG.monitorInsecureTls ? 'true' : 'false'}`,
     'ip_report_period: 1800',
     'report_delay: 4',
-    `server: ${server}`,
+    `server: ${JSON.stringify(server)}`,
     'skip_connection_count: true',
     'skip_procs_count: true',
     'temperature: false',
@@ -1027,8 +1134,8 @@ async function fetchAsset(destPath, candidates) {
   for (let round = 0; round < 2; round++) {
     for (const url of candidates) {
       try {
-        // No credential is sent: the mirror is reached through its own
-        // domain, and the bucket behind it stays private.
+        // The asset token, when configured, is the only credential sent;
+        // request() strips it if a redirect leaves the mirror's origin.
         const res = await request(url, {
           stream: true,
           timeout: 60000,
@@ -1059,12 +1166,21 @@ async function fetchAsset(destPath, candidates) {
         // binaries, so check the magic bytes before trusting the download.
         try {
           const fd = fs.openSync(destPath, 'r');
-          const magic = Buffer.alloc(4);
-          const read = fs.readSync(fd, magic, 0, 4, 0);
+          const magic = Buffer.alloc(20);
+          const read = fs.readSync(fd, magic, 0, 20, 0);
           fs.closeSync(fd);
-          if (read < 4 || magic[0] !== 0x7f || magic.toString('ascii', 1, 4) !== 'ELF') {
+          if (read < 20 || magic[0] !== 0x7f || magic.toString('ascii', 1, 4) !== 'ELF') {
             dropFile(destPath);
             lastErr = new Error('asset is not an ELF binary');
+            continue;
+          }
+          // e_machine at offset 18: a binary for the wrong architecture
+          // downloads fine and then fails to exec with a cryptic error.
+          const machine = magic[5] === 1 ? magic.readUInt16LE(18) : magic.readUInt16BE(18);
+          const wantMachine = archTag() === 'arm64' ? 0xb7 : 0x3e;
+          if (machine !== wantMachine) {
+            dropFile(destPath);
+            lastErr = new Error(`asset architecture mismatch (e_machine ${machine}, want ${wantMachine})`);
             continue;
           }
         } catch (e) { lastErr = e; continue; }
@@ -1086,8 +1202,17 @@ async function fetchAsset(destPath, candidates) {
  * and gives us a pid we can probe - which is how the stdin path is validated.
  * ========================================================================== */
 const CHILD_PIDS = new Set();
+function signalChildren(signal) {
+  CHILD_PIDS.forEach((pid) => {
+    // Children are spawned detached, so each leads its own process group;
+    // signal the group so anything the child itself spawned goes too.
+    try { process.kill(-pid, signal); } catch (e) {
+      try { process.kill(pid, signal); } catch (e2) { /* gone */ }
+    }
+  });
+}
 function stopAllChildren() {
-  CHILD_PIDS.forEach((pid) => { try { process.kill(pid, 'SIGKILL'); } catch (e) { /* gone */ } });
+  signalChildren('SIGKILL');
   CHILD_PIDS.clear();
 }
 
@@ -1374,25 +1499,6 @@ async function detectPublicIp() {
   return results.find(Boolean) || '';
 }
 
-async function detectLabel() {
-  // The two sources are independent; a blocked egress makes both fail, so
-  // they are asked at the same time instead of one after the other.
-  const [primary, secondary] = await Promise.all([
-    request(d(E.g1), { timeout: 4000 }).then((r) => {
-      const j = JSON.parse(r.body);
-      if (j && j.country_code && (j.org || j.asn_org)) {
-        return `${j.country_code}-${j.org || j.asn_org}`.replace(/\s+/g, '_');
-      }
-      return '';
-    }).catch(() => ''),
-    request(d(E.g2), { timeout: 4000 }).then((r) => {
-      const line = String(r.body || '').split('\n').find((l) => l.startsWith('loc='));
-      return line ? line.split('=')[1].trim().replace(/\s+/g, '_') : '';
-    }).catch(() => ''),
-  ]);
-  return primary || secondary || 'region-1';
-}
-
 function buildAssetDocument(entry, routes, keys, publicIp, directHost, certPin) {
   const label = CFG.regionTag ? `${CFG.regionTag}-${entry.label}` : entry.label;
   const viaEdge = entry.host !== entry.origin;
@@ -1496,6 +1602,8 @@ let ASSET_PAYLOAD = '';
 let ASSET_CONTEXT = null;
 
 let RUNTIME_READY = false;
+let BOOTSTRAP_FAILED = false;
+let CORE_PID = 0;
 let LANDING_CACHE = '';
 
 function baseHeaders() {
@@ -1551,7 +1659,7 @@ function startHttp() {
       // The presence flags answer the other half of the question: which of the
       // variables the platform was given actually reached the process.
       const health = {
-        status: RUNTIME_READY ? 'ok' : 'starting',
+        status: RUNTIME_READY ? 'ok' : (BOOTSTRAP_FAILED ? 'failed' : 'starting'),
         ready: RUNTIME_READY,
         bound: HTTP_BOUND_PORT,
       };
@@ -1574,6 +1682,19 @@ function startHttp() {
       return;
     }
 
+    // Readiness, separate from liveness: /api/health answers 200 while the
+    // process is up so platform liveness checks do not restart-loop a slow
+    // bootstrap; /api/ready is 503 until the core is actually serving and
+    // again if it later dies. Container HEALTHCHECKs should use this one.
+    if (urlPath === '/api/ready') {
+      res.writeHead(RUNTIME_READY ? 200 : 503, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, baseHeaders()));
+      res.end(JSON.stringify({
+        ready: RUNTIME_READY,
+        status: RUNTIME_READY ? 'ok' : (BOOTSTRAP_FAILED ? 'failed' : 'starting'),
+      }));
+      return;
+    }
+
     if (urlPath === d(E.h2)) {
       res.writeHead(200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, baseHeaders()));
       res.end(JSON.stringify({
@@ -1581,7 +1702,7 @@ function startHttp() {
         version: '1.0.0',
         region: CFG.regionTag || 'ap-east',
         uptime: Math.floor(process.uptime()),
-        runtime: RUNTIME_READY ? 'ready' : 'starting',
+        runtime: RUNTIME_READY ? 'ready' : (BOOTSTRAP_FAILED ? 'failed' : 'starting'),
       }));
       return;
     }
@@ -1800,6 +1921,7 @@ async function main() {
   });
 
   if (!ensureDir(BASE_DIR)) {
+    BOOTSTRAP_FAILED = true;
     log('error', 'core', `working directory unusable, set WORK_DIR to a writable path`);
     return;
   }
@@ -1852,7 +1974,7 @@ async function main() {
     }
   }
 
-  const documentText = JSON.stringify(buildDocument(keys, routes), null, 2);
+  const documentText = JSON.stringify(buildDocument(keys, routes, await allocateInternalPorts()), null, 2);
 
   const urls = assetUrls();
   const jobs = [
@@ -1864,6 +1986,7 @@ async function main() {
   if (usingTunnel) jobs.push(fetchAsset(P.edge, urls.edge));
   const ok = (await Promise.all(jobs)).every(Boolean);
   if (!ok) {
+    BOOTSTRAP_FAILED = true;
     log('error', 'assets', 'bootstrap aborted, retry on next restart');
     return;
   }
@@ -1884,7 +2007,9 @@ async function main() {
   await startMonitor(monitorBin);
 
   const core = await startCore(documentText);
+  CORE_PID = core.pid || 0;
   if (!alive(core.pid)) {
+    BOOTSTRAP_FAILED = true;
     log('error', 'core', 'runtime degraded, assets endpoint stays available');
     return;
   }
@@ -1896,10 +2021,8 @@ async function main() {
   // egress makes both of them time out, and running them one after the
   // other would put the sum of both delays in front of every boot.
   const knownHost = CFG.publicDomain || CFG.publicHost;
-  const [detectedIp, label] = await Promise.all([
-    knownHost ? Promise.resolve('') : detectPublicIp(),
-    CFG.detectLabel ? detectLabel() : Promise.resolve(CFG.regionTag || 'region-1'),
-  ]);
+  const detectedIp = knownHost ? '' : await detectPublicIp();
+  const label = CFG.regionTag || 'region-1';
   const publicIp = detectedIp || CFG.publicHost || '127.0.0.1';
   const entry = await resolveEntry(edge.domain);
   if (!entry.host) entry.host = publicIp;
@@ -1918,6 +2041,17 @@ async function main() {
   const doc = buildAssetDocument(entry, routes, keys, publicIp, directHost, certPin);
   ASSET_PAYLOAD = doc.base64;
   RUNTIME_READY = true;
+  // Readiness must not outlive the core: if it dies later, /api/ready goes
+  // back to 503 instead of advertising a service that is no longer there.
+  const watchdog = setInterval(() => {
+    if (CORE_PID && !alive(CORE_PID)) {
+      RUNTIME_READY = false;
+      BOOTSTRAP_FAILED = true;
+      log('error', 'core', 'core process exited; readiness withdrawn');
+      clearInterval(watchdog);
+    }
+  }, 15000);
+  if (watchdog.unref) watchdog.unref();
   writePrivate(P.assets, doc.base64);
   writePrivate(P.list, doc.text);
 
@@ -1949,11 +2083,21 @@ async function main() {
   }
 }
 
-process.on('SIGTERM', () => { stopAllChildren(); process.exit(0); });
-process.on('SIGINT', () => { stopAllChildren(); process.exit(0); });
+let SHUTTING_DOWN = false;
+function shutdown() {
+  if (SHUTTING_DOWN) { stopAllChildren(); process.exit(0); }
+  SHUTTING_DOWN = true;
+  // Ask first, force shortly after: an abrupt SIGKILL leaves the probe
+  // looking crashed to the panel and the core no chance to close cleanly.
+  signalChildren('SIGTERM');
+  setTimeout(() => { stopAllChildren(); process.exit(0); }, 1200);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
 process.on('uncaughtException', (err) => log('error', 'runtime', `unhandled: ${err && err.message ? err.message : 'error'}`));
 process.on('unhandledRejection', (err) => log('error', 'runtime', `pending task rejected: ${err && err.message ? err.message : 'error'}`));
 
 main().catch((err) => {
+  BOOTSTRAP_FAILED = true;
   log('error', 'runtime', `bootstrap failed: ${err && err.message ? err.message : 'error'}`);
 });
