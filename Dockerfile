@@ -1,4 +1,4 @@
-FROM node:alpine
+FROM node:22-alpine
 
 WORKDIR /srv/app
 
@@ -14,5 +14,8 @@ ENV NODE_ENV=production \
     WORK_DIR=/srv/app/.runtime
 
 EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+  CMD wget -qO- "http://127.0.0.1:${PORT:-3000}/api/health" >/dev/null 2>&1 || exit 1
 
 CMD ["node", "server.js"]

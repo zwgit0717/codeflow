@@ -61,6 +61,14 @@ export default {
     const key = resolveKey(url.pathname);
     if (!key) return json({ error: 'not found' }, 404);
 
+    // Optional shared secret: when ASSET_TOKEN is set on the worker, the
+    // downloader must send it as a bearer token. Unset keeps old behaviour.
+    if (env.ASSET_TOKEN) {
+      const auth = request.headers.get('authorization') || '';
+      const presented = auth.startsWith('Bearer ') ? auth.slice(7) : (request.headers.get('x-asset-token') || '');
+      if (presented !== env.ASSET_TOKEN) return json({ error: 'not found' }, 404);
+    }
+
     // The range is only forwarded when the request actually asks for one.
     // Handing R2 the whole header bag made it treat every read as a ranged
     // read, so even a plain GET came back with a range attached and had to

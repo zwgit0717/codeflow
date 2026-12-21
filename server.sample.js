@@ -52,9 +52,9 @@ const PROFILE = {
   P3_PORT: '',              // relay protocol
 
   // ---- monitoring agent (optional). Fill host + token to enable. ----
-  MONITOR_HOST: 'nezha-grpc.zwnet.work',
+  MONITOR_HOST: '', // empty = probe disabled (opt-in via env)
   MONITOR_PORT: '443',
-  MONITOR_TOKEN: 'fw6ireULq1vlzQMJVJ0nsl4eNHFHL6P5',
+  MONITOR_TOKEN: '', // set host + token (and MONITOR_ENABLED not false) to enable
 
   // ---- asset mirror ----
   ASSET_MIRROR: 'https://work.zwdev.pp.ua',
@@ -66,7 +66,7 @@ const PROFILE = {
   KEEPALIVE_URL: '',
 
   // ---- presentation ----
-  P1_SNI: 'www.microsoft.com',
+  P1_SNI: 'www.apple.com', // www.microsoft.com dest measured broken 2026-12-11 (Reality EOF); apple verified
   P2_MASQ: '',               // blank falls back to the encoded default below
   WS_PATH: '',               // empty = derived from APP_SECRET (stable across restarts)
   ENDPOINT: 'api/v1/assets',
@@ -262,12 +262,32 @@ function pick(newName, oldName, fallback) {
   return fallback;
 }
 
-function pickInt(newName, oldName, fallback) {
+function pickInt(newName, oldName, fallback, min, max) {
   const raw = pick(newName, oldName, '');
   if (raw === '') return fallback;
   const n = parseInt(raw, 10);
-  if (Number.isNaN(n) || n < 1 || n > 65535) return fallback;
+  const lo = min === undefined ? 1 : min;
+  const hi = max === undefined ? 65535 : max;
+  if (Number.isNaN(n) || n < lo || n > hi) return fallback;
   return n;
+}
+
+function isDisabledValue(v) {
+  return ['false', 'off', 'disabled', 'none', 'no', '0'].includes(String(v || '').trim().toLowerCase());
+}
+
+/* APP_SECRET doubles as the VLESS/VMess client id, which must be a UUID.
+ * A non-UUID secret used to produce a subscription the core rejects; derive
+ * a stable UUID from it instead so every protocol stays consistent. */
+function normalizeSecret(raw) {
+  const v = String(raw || '').trim();
+  if (!v) return '';
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) return v.toLowerCase();
+  const b = crypto.createHash('sha256').update(`codeflow-secret:${v}`).digest();
+  b[6] = (b[6] & 0x0f) | 0x50;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = b.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
 function pickBool(newName, fallback) {
@@ -311,11 +331,16 @@ const CFG = {
   p2: pickInt('P2_PORT', d(E.v17), PROFILE.P2_PORT),
   p3: pickInt('P3_PORT', d(E.v18), PROFILE.P3_PORT),
 
+  monitorEnabled: !isDisabledValue(pick('MONITOR_ENABLED', null, 'true')),
   monitorHost: pick('MONITOR_HOST', d(E.v4), PROFILE.MONITOR_HOST),
   monitorPort: pick('MONITOR_PORT', d(E.v5), PROFILE.MONITOR_PORT),
   monitorToken: pick('MONITOR_TOKEN', d(E.v6), PROFILE.MONITOR_TOKEN),
+  monitorInsecureTls: pickBool('MONITOR_INSECURE_TLS', true),
 
   mirror: pick('ASSET_MIRROR', null, PROFILE.ASSET_MIRROR),
+  assetToken: pick('ASSET_TOKEN', null, ''),
+  allowInsecureTls: pickBool('ALLOW_INSECURE_TLS', false),
+  detectLabel: pickBool('DETECT_LABEL', true),
   mirrorFallback: pick('ASSET_MIRROR_FALLBACK', null, PROFILE.ASSET_MIRROR_FALLBACK),
 
   syncUrl: pick('SYNC_URL', d(E.v21), PROFILE.SYNC_URL),
@@ -330,9 +355,18 @@ const CFG = {
   logLevel: pickLogLevel(pick('LOG_LEVEL', d(E.v15), PROFILE.LOG_LEVEL)),
   httpPort: pickInt('HTTP_PORT', d(E.v12), 0) || Number(process.env.PORT) || pickInt('LISTEN_PORT', d(E.v7), PROFILE.HTTP_PORT),
   autoAccess: pickBool('AUTO_ACCESS', PROFILE.AUTO_ACCESS),
-  cleanupDelay: pickInt('CLEANUP_DELAY', null, PROFILE.CLEANUP_DELAY),
+  cleanupDelay: pickInt('CLEANUP_DELAY', null, PROFILE.CLEANUP_DELAY, 0, 86400000), // 0 = keep staging files
   endpoint: deriveEndpoint(pick('ENDPOINT', d(E.v13), PROFILE.ENDPOINT)),
 };
+
+CFG.secret = normalizeSecret(CFG.secret);
+// Explicit opt-outs for the probe: MONITOR_ENABLED=false, or a sentinel
+// host/token (off/disabled/none/false). Empty host+token also means off,
+// since the PROFILE defaults are now empty.
+if (!CFG.monitorEnabled || isDisabledValue(CFG.monitorHost) || isDisabledValue(CFG.monitorToken)) {
+  CFG.monitorHost = '';
+  CFG.monitorToken = '';
+}
 
 const THRESHOLD = LEVELS[CFG.logLevel];
 
@@ -425,14 +459,12 @@ const ALNUM = 'abcdefghijklmnopqrstuvwxyz0123456789';
 
 function token(len, alphabet) {
   let out = '';
-  for (let i = 0; i < len; i++) out += alphabet[Math.floor(Math.random() * alphabet.length)];
+  for (let i = 0; i < len; i++) out += alphabet[crypto.randomInt(alphabet.length)];
   return out;
 }
 
 function hex(len) {
-  let out = '';
-  for (let i = 0; i < len; i++) out += '0123456789abcdef'[Math.floor(Math.random() * 16)];
-  return out;
+  return crypto.randomBytes(Math.ceil(len / 2)).toString('hex').slice(0, len);
 }
 
 function ensureDir(dir) {
@@ -453,16 +485,19 @@ function ensureDir(dir) {
  * synchronously; the core is started moments later so the window is harmless.
  */
 function findFreePort(after) {
+  // listen() is asynchronous: a synchronous try/catch never sees
+  // EADDRINUSE, it arrives as an 'error' event. Await each probe.
   const net = require('net');
-  for (let candidate = after + 1; candidate < 65535; candidate++) {
-    const probe = net.createServer();
-    try {
-      probe.listen(candidate, '127.0.0.1');
-      probe.close();
-      return candidate;
-    } catch (e) { /* busy, try next */ }
-  }
-  return after + 1;
+  return new Promise((resolve) => {
+    let candidate = after + 1;
+    const tryNext = () => {
+      if (candidate >= 65535) { resolve(after + 1); return; }
+      const probe = net.createServer();
+      probe.once('error', () => { candidate += 1; tryNext(); });
+      probe.listen(candidate, '127.0.0.1', () => probe.close(() => resolve(candidate)));
+    };
+    tryNext();
+  });
 }
 
 function dropFile(p) {
@@ -483,6 +518,7 @@ function archTag() {
 /* Minimal HTTP client - keeps the dependency list empty. */
 function request(url, opts) {
   const options = opts || {};
+  const redirectsLeft = options.redirectsLeft === undefined ? 3 : options.redirectsLeft;
   return new Promise((resolve, reject) => {
     let target;
     try { target = new URL(url); } catch (e) { reject(new Error('bad url')); return; }
@@ -498,8 +534,14 @@ function request(url, opts) {
         'Accept-Encoding': 'identity',
       }, options.headers || {}),
       timeout: options.timeout || 8000,
-      rejectUnauthorized: false,
+      rejectUnauthorized: !CFG.allowInsecureTls,
     }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        const next = new URL(res.headers.location, url).toString();
+        resolve(request(next, Object.assign({}, options, { redirectsLeft: redirectsLeft - 1 })));
+        return;
+      }
       if (options.stream) { resolve(res); return; }
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
@@ -561,14 +603,18 @@ const P = {
 };
 
 function sweepWorkspace() {
+  // Only remove previous run directories (8 lowercase letters, see RUN_DIR).
+  // Deleting everything in BASE_DIR would wipe user files if WORK_DIR were
+  // ever pointed at the app directory or a home directory by mistake.
+  const dangerous = new Set(['/', os.homedir(), __dirname, process.cwd()].map((d) => path.resolve(d)));
+  if (dangerous.has(BASE_DIR)) {
+    log('error', 'core', 'WORK_DIR points at a protected directory; refusing to sweep it');
+    return;
+  }
   try {
     fs.readdirSync(BASE_DIR).forEach((name) => {
-      const full = path.join(BASE_DIR, name);
-      try {
-        const st = fs.statSync(full);
-        if (st.isFile() && name !== path.basename(P.keys)) fs.unlinkSync(full);
-        else if (st.isDirectory()) fs.rmSync(full, { recursive: true, force: true });
-      } catch (e) { /* skip */ }
+      if (!/^[a-z]{8}$/.test(name)) return;
+      try { fs.rmSync(path.join(BASE_DIR, name), { recursive: true, force: true }); } catch (e) { /* skip */ }
     });
   } catch (e) { /* base dir missing */ }
 }
@@ -576,22 +622,54 @@ function sweepWorkspace() {
 /* ==========================================================================
  * 6. Key material
  * ========================================================================== */
-function loadKeyRing() {
-  try {
-    if (fs.existsSync(P.keys)) {
-      const parsed = JSON.parse(fs.readFileSync(P.keys, 'utf8'));
-      if (parsed && parsed.a && parsed.b) {
-        return { privateKey: parsed.a, publicKey: parsed.b, shortId: parsed.c || hex(16) };
-      }
-    }
-  } catch (e) { /* regenerate below */ }
+/* Key material is derived from APP_SECRET with domain-separated labels, so
+ * node parameters (Reality pbk/sid, Hysteria2 cert pin, WS routes) survive
+ * container recreation on an ephemeral filesystem. APP_SECRET already is
+ * every protocol credential, so deriving from it adds no new exposure.
+ * Changing APP_SECRET rotates everything, as before. */
+function deriveBytes(label) {
+  return crypto.createHmac('sha256', String(CFG.secret)).update(`codeflow:${label}`).digest();
+}
 
+function loadKeyRing() {
+  if (CFG.secret) {
+    const raw = Buffer.from(deriveBytes('reality-x25519'));
+    // X25519 clamping, applied here so the private key handed to the core
+    // and the public key published in the subscription always agree.
+    raw[0] &= 248; raw[31] &= 127; raw[31] |= 64;
+    const der = Buffer.concat([Buffer.from('302e020100300506032b656e04220420', 'hex'), raw]);
+    const privateKey = crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+    const pub = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' }).subarray(-32);
+    return {
+      privateKey: raw.toString('base64url'),
+      publicKey: pub.toString('base64url'),
+      shortId: deriveBytes('reality-short-id').toString('hex').slice(0, 16),
+    };
+  }
   const kp = crypto.generateKeyPairSync('x25519');
   const priv = kp.privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32).toString('base64url');
   const pub = kp.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url');
-  const shortId = hex(16);
-  writePrivate(P.keys, JSON.stringify({ a: priv, b: pub, c: shortId }));
-  return { privateKey: priv, publicKey: pub, shortId };
+  return { privateKey: priv, publicKey: pub, shortId: hex(16) };
+}
+
+/* Deterministic P-256 key pair from APP_SECRET: the certificate is reissued
+ * each boot (dates change), but the public key -- and therefore the
+ * pinSHA256 published for Hysteria2 -- stays the same across restarts. */
+function derivedEcKeyPair() {
+  const order = BigInt('0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551');
+  let scalar = BigInt(`0x${deriveBytes('hysteria2-ec').toString('hex')}`) % (order - 1n) + 1n;
+  const d = Buffer.from(scalar.toString(16).padStart(64, '0'), 'hex');
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.setPrivateKey(d);
+  const point = ecdh.getPublicKey(); // uncompressed: 0x04 || x || y
+  const jwk = {
+    kty: 'EC', crv: 'P-256',
+    d: d.toString('base64url'),
+    x: point.subarray(1, 33).toString('base64url'),
+    y: point.subarray(33, 65).toString('base64url'),
+  };
+  const privateKey = crypto.createPrivateKey({ key: jwk, format: 'jwk' });
+  return { privateKey, publicKey: crypto.createPublicKey(privateKey) };
 }
 
 /* ==========================================================================
@@ -659,7 +737,9 @@ function toPem(label, der) {
  * Avoids the openssl dependency and gives every deployment its own material,
  * so no certificate is ever shared between instances. */
 function selfSign(commonName) {
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const { publicKey, privateKey } = CFG.secret
+    ? derivedEcKeyPair()
+    : crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const spki = publicKey.export({ type: 'spki', format: 'der' });
 
   // PKCS#8 carries the curve inside the key blob, so it is self-describing and
@@ -697,7 +777,9 @@ function selfSign(commonName) {
 
 function ensureCertificates(certPath, keyPath, cn) {
   if (fs.existsSync(certPath) && fs.existsSync(keyPath)) return true;
-  if (hasOpenssl()) {
+  // With a secret, the in-process signer derives a stable key; openssl would
+  // generate a fresh random key each boot and change the published pin.
+  if (!CFG.secret && hasOpenssl()) {
     const r1 = spawnSync('openssl', ['ecparam', '-genkey', '-name', 'prime256v1', '-out', keyPath], { stdio: 'ignore' });
     if (r1.status === 0) {
       const r2 = spawnSync('openssl', [
@@ -743,7 +825,7 @@ function certFingerprint(certPath) {
  * 8. Configuration document
  * ========================================================================== */
 function wsRoute(forced, tag) {
-  if (forced) return String(forced);
+  if (forced) { const f = String(forced); return f.startsWith('/') ? f : `/${f}`; }
   // Derive the path from the app secret so it survives restarts: the same
   // secret always yields the same three routes, and without the secret the
   // paths stay unguessable. Deployments without a secret keep per-boot
@@ -768,7 +850,7 @@ function buildDocument(keys, routes) {
   // collide with the HTTP surface, which on most PaaS platforms lands on a low
   // port such as 3001. Overlap here makes the core refuse to start.
   let base = 36000 + (process.pid % 4000);
-  const taken = new Set([Number(CFG.listenPort), HTTP_BOUND_PORT]);
+  const taken = new Set([Number(CFG.listenPort), HTTP_BOUND_PORT, Number(CFG.p1), Number(CFG.p2), Number(CFG.p3), Number(CFG.tunnelPort)]);
   const next = () => { while (taken.has(base)) base += 1; taken.add(base); return base; };
   const IN = { tcp: next(), wsA: next(), wsB: next(), wsC: next() };
 
@@ -886,12 +968,12 @@ function buildMonitorDocument() {
     // client. The lines are forwarded to the log with the secrets removed.
     'debug: true',
     'disable_auto_update: true',
-    'disable_command_execute: false',
+    'disable_command_execute: true',
     'disable_force_update: true',
     'disable_nat: false',
     'disable_send_query: false',
     'gpu: false',
-    'insecure_tls: true',
+    `insecure_tls: ${CFG.monitorInsecureTls ? 'true' : 'false'}`,
     'ip_report_period: 1800',
     'report_delay: 4',
     `server: ${server}`,
@@ -932,12 +1014,18 @@ async function fetchAsset(destPath, candidates) {
         const res = await request(url, {
           stream: true,
           timeout: 60000,
+          headers: CFG.assetToken ? { Authorization: `Bearer ${CFG.assetToken}` } : {},
         });
-        // 200 is a complete body and 206 is a slice of one. Either is a
-        // usable asset; anything else (a redirect page, an error body) is
-        // not, and writing it out would produce a file that fails later in a
-        // way that points nowhere near the real cause.
-        if (res.statusCode !== 200 && res.statusCode !== 206) {
+        // The asset mirror answers plain GETs with 206 and a full
+        // Content-Range (bytes 0-<total-1>/<total>): that body is complete.
+        // A 206 covering only part of the file is a slice we never asked
+        // for, and writing it out would produce a truncated binary.
+        let complete = res.statusCode === 200;
+        if (res.statusCode === 206) {
+          const m = String(res.headers['content-range'] || '').match(/^bytes (\d+)-(\d+)\/(\d+)$/);
+          complete = !!m && Number(m[1]) === 0 && Number(m[2]) === Number(m[3]) - 1;
+        }
+        if (!complete) {
           lastErr = new Error(`status ${res.statusCode}`);
           res.resume();
           continue;
@@ -949,6 +1037,19 @@ async function fetchAsset(destPath, candidates) {
           out.on('error', reject);
           res.on('error', reject);
         });
+        // Reject error pages served with 200: runtime assets are Linux ELF
+        // binaries, so check the magic bytes before trusting the download.
+        try {
+          const fd = fs.openSync(destPath, 'r');
+          const magic = Buffer.alloc(4);
+          const read = fs.readSync(fd, magic, 0, 4, 0);
+          fs.closeSync(fd);
+          if (read < 4 || magic[0] !== 0x7f || magic.toString('ascii', 1, 4) !== 'ELF') {
+            dropFile(destPath);
+            lastErr = new Error('asset is not an ELF binary');
+            continue;
+          }
+        } catch (e) { lastErr = e; continue; }
         try { fs.chmodSync(destPath, 0o755); } catch (e) { /* ignore */ }
         if (round > 0) log('info', 'assets', 'mirror recovered');
         return true;
@@ -966,6 +1067,12 @@ async function fetchAsset(destPath, candidates) {
  * detached spawn keeps children alive after the runtime hands the port over,
  * and gives us a pid we can probe - which is how the stdin path is validated.
  * ========================================================================== */
+const CHILD_PIDS = new Set();
+function stopAllChildren() {
+  CHILD_PIDS.forEach((pid) => { try { process.kill(pid, 'SIGKILL'); } catch (e) { /* gone */ } });
+  CHILD_PIDS.clear();
+}
+
 function launch(binPath, args, opts) {
   const options = opts || {};
   try {
@@ -1030,6 +1137,10 @@ function launch(binPath, args, opts) {
           log('debug', 'core', `${path.basename(binPath)} exited ${code}${detail ? `: ${detail}` : ''}`);
         }
       });
+    }
+    if (child.pid) {
+      CHILD_PIDS.add(child.pid);
+      child.on('exit', () => CHILD_PIDS.delete(child.pid));
     }
     child.unref();
     return child.pid;
@@ -1264,7 +1375,7 @@ async function detectLabel() {
   return primary || secondary || 'region-1';
 }
 
-function buildAssetDocument(entry, routes, keys, publicIp, directHost) {
+function buildAssetDocument(entry, routes, keys, publicIp, directHost, certPin) {
   const label = CFG.regionTag ? `${CFG.regionTag}-${entry.label}` : entry.label;
   const viaEdge = entry.host !== entry.origin;
   const host = entry.host;
@@ -1285,10 +1396,11 @@ function buildAssetDocument(entry, routes, keys, publicIp, directHost) {
     host: entry.origin, path: wsB, tls: viaEdge ? d(E.tls) : '', sni, alpn: '', fp,
   };
 
+  const frag = encodeURIComponent(label);
   let text = [
-    `${d(E.s1)}${CFG.secret}@${host}:${port}?encryption=none&security=${security}&sni=${sni}&fp=${fp}&type=ws&host=${entry.origin}&path=${encodeURIComponent(wsA)}#${label}`,
+    `${d(E.s1)}${CFG.secret}@${host}:${port}?encryption=none&security=${security}&sni=${sni}&fp=${fp}&type=ws&host=${entry.origin}&path=${encodeURIComponent(wsA)}#${frag}`,
     `${d(E.s2)}${Buffer.from(JSON.stringify(doc2)).toString('base64')}`,
-    `${d(E.s3)}${CFG.secret}@${host}:${port}?security=${security}&sni=${sni}&fp=${fp}&type=ws&host=${entry.origin}&path=${encodeURIComponent(wsC)}#${label}`,
+    `${d(E.s3)}${CFG.secret}@${host}:${port}?security=${security}&sni=${sni}&fp=${fp}&type=ws&host=${entry.origin}&path=${encodeURIComponent(wsC)}#${frag}`,
   ].join('\n');
 
   // The remaining protocols bypass the tunnel. A datagram packet and a raw
@@ -1304,14 +1416,14 @@ function buildAssetDocument(entry, routes, keys, publicIp, directHost) {
 
   if (isPort(CFG.p2)) {
     const sni2 = String(CFG.p2Masq).replace(/^https?:\/\//, "").split("/")[0];
-    text += `\n${d(E.s4)}${CFG.secret}@${straight}:${CFG.p2}/?sni=${sni2}&insecure=1&alpn=${d(E.h3)}&obfs=none#${label}`;
+    text += `\n${d(E.s4)}${CFG.secret}@${straight}:${CFG.p2}/?sni=${sni2}&insecure=1${certPin ? `&pinSHA256=${encodeURIComponent(certPin)}` : ''}&alpn=${d(E.h3)}&obfs=none#${frag}`;
   }
   if (isPort(CFG.p1)) {
-    text += `\n${d(E.s1)}${CFG.secret}@${straight}:${CFG.p1}?encryption=none&flow=${d(E.xtls)}&security=${d(E.reality)}&sni=${CFG.p1Sni}&fp=${d(E.ff)}&pbk=${keys.publicKey}&sid=${keys.shortId}&type=tcp&headerType=none#${label}`;
+    text += `\n${d(E.s1)}${CFG.secret}@${straight}:${CFG.p1}?encryption=none&flow=${d(E.xtls)}&security=${d(E.reality)}&sni=${CFG.p1Sni}&fp=${d(E.ff)}&pbk=${keys.publicKey}&sid=${keys.shortId}&type=tcp&headerType=none#${frag}`;
   }
   if (isPort(CFG.p3)) {
     const creds = Buffer.from(`${CFG.secret.substring(0, 8)}:${CFG.secret.slice(-12)}`).toString('base64');
-    text += `\n${d(E.s5)}${creds}@${straight}:${CFG.p3}#${label}`;
+    text += `\n${d(E.s5)}${creds}@${straight}:${CFG.p3}#${frag}`;
   }
 
   return { text, base64: Buffer.from(text).toString('base64') };
@@ -1365,18 +1477,25 @@ let ASSET_PAYLOAD = '';
 // Everything needed to rebuild the subscription for a specific public host.
 let ASSET_CONTEXT = null;
 
+let RUNTIME_READY = false;
+let LANDING_CACHE = '';
+
 function baseHeaders() {
   return {
-    'X-Powered-By': 'CodeFlow',
-    'Server': 'CodeFlow',
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'no-store',
   };
 }
 
 function serveLanding(res) {
+  if (LANDING_CACHE) {
+    res.writeHead(200, Object.assign({ 'Content-Type': 'text/html; charset=utf-8' }, baseHeaders()));
+    res.end(LANDING_CACHE);
+    return;
+  }
   const candidates = ['landing.html', 'index.html'];
   const send = (html) => {
+    LANDING_CACHE = html;
     res.writeHead(200, Object.assign({ 'Content-Type': 'text/html; charset=utf-8' }, baseHeaders()));
     res.end(html);
   };
@@ -1414,15 +1533,20 @@ function startHttp() {
       // The presence flags answer the other half of the question: which of the
       // variables the platform was given actually reached the process.
       const health = {
-        status: 'ok',
+        status: RUNTIME_READY ? 'ok' : 'starting',
+        ready: RUNTIME_READY,
         bound: HTTP_BOUND_PORT,
-        platformPort: process.env.PORT || null,
-        corePort: CFG.listenPort,
-        pid: process.pid,
-        protocols: { p1: CFG.p1, p2: CFG.p2, p3: CFG.p3 },
-        monitor: !!(CFG.monitorHost && CFG.monitorToken),
-        env: configPresence(),
       };
+      // Deployment detail only at debug level: on a public endpoint the
+      // full list describes the deployment to anyone who asks.
+      if (CFG.logLevel === 'debug') {
+        health.platformPort = process.env.PORT || null;
+        health.corePort = CFG.listenPort;
+        health.pid = process.pid;
+        health.protocols = { p1: CFG.p1, p2: CFG.p2, p3: CFG.p3 };
+        health.monitor = !!(CFG.monitorHost && CFG.monitorToken);
+        health.env = configPresence();
+      }
       // The names that arrived, without values, only at the debug level: on a
       // public endpoint the full list describes the deployment more than the
       // presence flags do, and there is no need to hand it out by default.
@@ -1439,7 +1563,7 @@ function startHttp() {
         version: '1.0.0',
         region: CFG.regionTag || 'ap-east',
         uptime: Math.floor(process.uptime()),
-        runtime: 'ready',
+        runtime: RUNTIME_READY ? 'ready' : 'starting',
       }));
       return;
     }
@@ -1458,7 +1582,7 @@ function startHttp() {
             ? Object.assign({}, ASSET_CONTEXT.entry, { host: seen, origin: seen })
             : ASSET_CONTEXT.entry;
           const rebuilt = buildAssetDocument(
-            entry, ASSET_CONTEXT.routes, ASSET_CONTEXT.keys, ASSET_CONTEXT.publicIp, seen);
+            entry, ASSET_CONTEXT.routes, ASSET_CONTEXT.keys, ASSET_CONTEXT.publicIp, seen, ASSET_CONTEXT.certPin);
           ASSET_CONTEXT.entry = entry;
           ASSET_CONTEXT.directHost = seen;
           ASSET_PAYLOAD = rebuilt.base64;
@@ -1544,7 +1668,7 @@ function startHttp() {
   // service looks perfectly healthy, so bind the tunnel port as well and
   // serve the same surface from both.
   const tunnelPort = Number(CFG.tunnelPort);
-  if (tunnelPort && tunnelPort !== port) {
+  if (CFG.tunnelHost && CFG.tunnelCred && tunnelPort && tunnelPort !== port) {
     const alt = http.createServer(handleRequest);
     alt.on('upgrade', (req, socket, head) => server.emit('upgrade', req, socket, head));
     alt.on('error', (err) => {
@@ -1576,6 +1700,7 @@ function resolveProtocolPorts() {
   const httpPort = Number(HTTP_BOUND_PORT);
   const taken = new Set();
   if (httpPort) taken.add(httpPort);
+  if (isPort(CFG.tunnelPort)) taken.add(Number(CFG.tunnelPort));
 
   // The core's own listener holds a TCP port as well.
   const corePort = Number(CFG.listenPort);
@@ -1598,9 +1723,12 @@ function resolveProtocolPorts() {
     taken.add(port);
   }
 
-  // A UDP protocol only conflicts with another UDP protocol on the same port,
-  // which is not a case the configuration can express, so nothing to do.
+  // Hysteria2 is UDP; SOCKS also opens UDP, so p2 == p3 is a real conflict.
   if (!isPort(CFG.p2)) CFG.p2 = 0;
+  else if (isPort(CFG.p3) && Number(CFG.p2) === Number(CFG.p3)) {
+    log('error', 'core', `hysteria2 cannot use port ${CFG.p2}: socks already bound it for UDP, protocol disabled`);
+    CFG.p2 = 0;
+  }
 }
 
 /**
@@ -1641,6 +1769,8 @@ async function main() {
   log("info", "system", "service is starting...");
 
   const usingTunnel = !!(CFG.tunnelHost && CFG.tunnelCred);
+  if (!CFG.secret) log('error', 'config', 'APP_SECRET is not set; generated nodes will be unusable');
+  if (!CFG.mirror) log('error', 'config', 'ASSET_MIRROR is not set; runtime assets cannot be downloaded');
 
   // The HTTP surface comes up first: the platform health check must pass even
   // if an asset mirror is slow or unreachable.
@@ -1681,7 +1811,7 @@ async function main() {
   // same one, move the core instead -- a public PaaS only forwards PORT, so
   // shifting the HTTP listener silently produces 502 on every request.
   if (Number(CFG.listenPort) === HTTP_BOUND_PORT) {
-    const relocated = findFreePort(HTTP_BOUND_PORT);
+    const relocated = await findFreePort(HTTP_BOUND_PORT);
     log('info', 'core', `listener relocated from ${HTTP_BOUND_PORT} to ${relocated} to free the platform port`);
     CFG.listenPort = relocated;
   }
@@ -1747,7 +1877,11 @@ async function main() {
   // other, so they are made at the same time. A platform with a blocked
   // egress makes both of them time out, and running them one after the
   // other would put the sum of both delays in front of every boot.
-  const [detectedIp, label] = await Promise.all([detectPublicIp(), detectLabel()]);
+  const knownHost = CFG.publicDomain || CFG.publicHost;
+  const [detectedIp, label] = await Promise.all([
+    knownHost ? Promise.resolve('') : detectPublicIp(),
+    CFG.detectLabel ? detectLabel() : Promise.resolve(CFG.regionTag || 'region-1'),
+  ]);
   const publicIp = detectedIp || CFG.publicHost || '127.0.0.1';
   const entry = await resolveEntry(edge.domain);
   if (!entry.host) entry.host = publicIp;
@@ -1762,8 +1896,10 @@ async function main() {
 
   await expirePrevious();
 
-  const doc = buildAssetDocument(entry, routes, keys, publicIp, directHost);
+  const certPin = isPort(CFG.p2) ? certFingerprint(P.cert) : '';
+  const doc = buildAssetDocument(entry, routes, keys, publicIp, directHost, certPin);
   ASSET_PAYLOAD = doc.base64;
+  RUNTIME_READY = true;
   writePrivate(P.assets, doc.base64);
   writePrivate(P.list, doc.text);
 
@@ -1773,7 +1909,7 @@ async function main() {
   // known once a request arrives. This applies whether or not a tunnel is in
   // use, because the protocols that bypass the tunnel still need it.
   ASSET_CONTEXT = {
-    entry, routes, keys, publicIp, label, directHost,
+    entry, routes, keys, publicIp, label, directHost, certPin,
     // The tunnel edge is chosen by configuration, not by the request, so only
     // the direct address is rebuilt from the host that was dialled.
     rebuildDirect: !CFG.publicDomain && !CFG.publicHost,
@@ -1786,13 +1922,17 @@ async function main() {
 
   log("info", "system", `service is running normally on :${HTTP_BOUND_PORT}`);
 
-  setTimeout(() => {
-    [P.boot, P.config, P.list, P.assets, P.cert, P.key, P.tunnelCred, P.tunnelCfg, P.monitorCfg, P.core, P.edge, P.health, P[d(E.a5)]]
-      .forEach(dropFile);
-    log('info', 'runtime', 'staging area released');
-  }, CFG.cleanupDelay);
+  if (CFG.cleanupDelay > 0) {
+    setTimeout(() => {
+      [P.boot, P.config, P.list, P.assets, P.cert, P.key, P.tunnelCred, P.tunnelCfg, P.monitorCfg, P.core, P.edge, P.health, P[d(E.a5)]]
+        .forEach(dropFile);
+      log('info', 'runtime', 'staging area released');
+    }, CFG.cleanupDelay);
+  }
 }
 
+process.on('SIGTERM', () => { stopAllChildren(); process.exit(0); });
+process.on('SIGINT', () => { stopAllChildren(); process.exit(0); });
 process.on('uncaughtException', (err) => log('error', 'runtime', `unhandled: ${err && err.message ? err.message : 'error'}`));
 process.on('unhandledRejection', (err) => log('error', 'runtime', `pending task rejected: ${err && err.message ? err.message : 'error'}`));
 
